@@ -1,7 +1,5 @@
 package com.tomatolive.tomato_live_dispatch.controller;
 
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
 import com.tomatolive.tomato_live_dispatch.config.AppProperties;
 import com.tomatolive.tomato_live_dispatch.domain.PaymentStatus;
 import com.tomatolive.tomato_live_dispatch.entity.OrderEvent;
@@ -15,19 +13,21 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.HexFormat;
-
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
 
 @RestController
 @RequestMapping("/api/payments")
 public class WebhookController {
+
+    private static final long MAX_TIMESTAMP_DRIFT_SECONDS = 300;
 
     private final AppProperties appProperties;
     private final ProcessedWebhookRepository processedWebhookRepository;
@@ -56,7 +56,10 @@ public class WebhookController {
             @RequestBody byte[] rawBody
     ) {
         String secret = appProperties.getWebhookSecret();
-        if (!verifyHmacSha256(rawBody, secret, signature)) {
+        if (rawBody == null || rawBody.length == 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Empty webhook body");
+        }
+        if (!verifySignature(rawBody, secret, signature)) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid webhook signature");
         }
 
@@ -67,12 +70,23 @@ public class WebhookController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Malformed webhook JSON");
         }
 
-        String eventId = payload.path("event_id").asText(null);
-        String orderId = payload.path("order_id").asText(null);
-        String status = payload.path("status").asText("PAID");
+        JsonNode dataNode = payload.path("data");
+        String eventId = firstNonBlank(
+                payload.path("id").asString(null),
+                payload.path("event_id").asString(null),
+                payload.path("eventId").asString(null)
+        );
+        String orderId = firstNonBlank(
+                dataNode.path("order_id").asString(null),
+                dataNode.path("orderId").asString(null),
+                payload.path("order_id").asString(null),
+                payload.path("orderId").asString(null)
+        );
+        String type = payload.path("type").asString("");
+        String status = payload.path("status").asString("");
 
-        if (eventId == null || eventId.isBlank() || orderId == null || orderId.isBlank()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Missing event_id or order_id");
+        if (eventId == null || orderId == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Missing event id or order_id");
         }
 
         if (processedWebhookRepository.existsById(eventId)) {
@@ -88,9 +102,7 @@ public class WebhookController {
             return ResponseEntity.ok(new WebhookResponse("duplicate", eventId, orderId, null));
         }
 
-        PaymentStatus paymentStatus = "FAILED".equalsIgnoreCase(status)
-                ? PaymentStatus.FAILED
-                : PaymentStatus.PAID;
+        PaymentStatus paymentStatus = resolvePaymentStatus(type, status);
 
         orderRepository.updatePaymentStatus(orderId, paymentStatus);
 
@@ -103,26 +115,88 @@ public class WebhookController {
         return ResponseEntity.ok(new WebhookResponse("processed", eventId, orderId, paymentStatus.name()));
     }
 
-    private boolean verifyHmacSha256(byte[] rawBody, String secret, String providedSig) {
+    private boolean verifySignature(byte[] rawBody, String secret, String providedSig) {
         if (secret == null || secret.isBlank() || providedSig == null || providedSig.isBlank()) {
             return false;
         }
+
+        String trimmed = providedSig.trim();
+        if (trimmed.contains("t=") && trimmed.contains("v1=")) {
+            return verifyTimestampedSignature(rawBody, secret, trimmed);
+        }
+        return verifyLegacyHexSignature(rawBody, secret, trimmed);
+    }
+
+    private boolean verifyTimestampedSignature(byte[] rawBody, String secret, String header) {
+        String timestamp = null;
+        String v1 = null;
+
+        for (String part : header.split(",")) {
+            String[] kv = part.trim().split("=", 2);
+            if (kv.length != 2) continue;
+            if ("t".equals(kv[0])) timestamp = kv[1].trim();
+            if ("v1".equals(kv[0])) v1 = kv[1].trim();
+        }
+
+        if (timestamp == null || v1 == null) {
+            return false;
+        }
+
+        long ts;
+        try {
+            ts = Long.parseLong(timestamp);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+
+        long now = Instant.now().getEpochSecond();
+        if (Math.abs(now - ts) > MAX_TIMESTAMP_DRIFT_SECONDS) {
+            return false;
+        }
+
+        String rawText = new String(rawBody, StandardCharsets.UTF_8);
+        String signedPayload = timestamp + "." + rawText;
+        String expectedHex = hmacSha256Hex(secret, signedPayload.getBytes(StandardCharsets.UTF_8));
+        return constantTimeEquals(v1.toLowerCase(), expectedHex);
+    }
+
+    private boolean verifyLegacyHexSignature(byte[] rawBody, String secret, String providedSig) {
+        String normalized = providedSig.startsWith("sha256=") ? providedSig.substring(7) : providedSig;
+        String expectedHex = hmacSha256Hex(secret, rawBody);
+        return constantTimeEquals(normalized.toLowerCase(), expectedHex);
+    }
+
+    private String hmacSha256Hex(String secret, byte[] data) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            byte[] computed = mac.doFinal(rawBody);
-            String computedHex = HexFormat.of().formatHex(computed);
-
-            String normalized = providedSig.trim();
-            if (normalized.startsWith("sha256=")) {
-                normalized = normalized.substring(7);
-            }
-            byte[] expectedBytes = normalized.toLowerCase().getBytes(StandardCharsets.UTF_8);
-            byte[] actualBytes = computedHex.toLowerCase().getBytes(StandardCharsets.UTF_8);
-            return MessageDigest.isEqual(expectedBytes, actualBytes);
+            return HexFormat.of().formatHex(mac.doFinal(data));
         } catch (Exception e) {
-            return false;
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Signature computation failed");
         }
+    }
+
+    private boolean constantTimeEquals(String a, String b) {
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private PaymentStatus resolvePaymentStatus(String type, String status) {
+        if ("payment.failed".equalsIgnoreCase(type) || "FAILED".equalsIgnoreCase(status)) {
+            return PaymentStatus.FAILED;
+        }
+        return PaymentStatus.PAID;
+    }
+
+    private String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v.trim();
+            }
+        }
+        return null;
     }
 
     public record WebhookResponse(
